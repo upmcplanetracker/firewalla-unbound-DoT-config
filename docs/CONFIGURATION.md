@@ -85,7 +85,7 @@ include: /home/pi/.firewalla/config/unbound_local/*
 ```
 As you can see by the include: line on the bottom, it loads all the parameters above and then tells Unbound to search in the local/user editable directory.  If the same settings are in the user config file, it will replace the default ones with the user ones.
 
-> **⚠️ Include order matters.** The `include:` uses a wildcard, so every file in `unbound_local/` is read in alphabetical order, as if it were pasted onto the end of the stock conf. `unbound_custom.conf` ends inside a `forward-zone:` block. If you also keep blocklist files in `unbound_local/` (e.g. from [firewalla-huge-blocklists](https://github.com/upmcplanetracker/firewalla-huge-blocklists)), **every one of them must start with its own `server:` line**. Otherwise their `local-zone:` lines are parsed as part of the `forward-zone:` and Unbound will not start.
+> **⚠️ Include order matters.** The `include:` uses a wildcard, so every file in `unbound_local/` is read in alphabetical order, as if it were pasted onto the end of the stock conf (hidden files, whose names start with `.`, are skipped). The stock conf ends in its `remote-control:` section, so a file that sorts *before* `unbound_custom.conf` must start with its own `server:` line. `unbound_custom.conf` has a `forward-zone:` block and then ends with a bare `server:` line, so files that sort *after* it are parsed as `server:` settings even without one. Files from [firewalla-huge-blocklists](https://github.com/upmcplanetracker/firewalla-huge-blocklists) always start with `server:`. Never keep backups or editor copies (`*.bak`, `*~`) in `unbound_local/`: Unbound loads them too.
 
 To check which Unbound version you are running (the bundled binary needs its own library folder on the path, which is why running it directly fails with a `libhiredis` error):
 
@@ -120,37 +120,51 @@ The first should return `NOERROR`, the second should return `SERVFAIL`.
     
         mkdir -p ~/.firewalla/config/unbound_local/
     
-3.  **Create** `unbound_custom.conf` in that directory:
+3.  **Download** the config and the test script to `/home/pi` (not into `unbound_local/`, which Unbound loads as soon as it restarts):
+    
+        cd /home/pi
+        curl -fO https://raw.githubusercontent.com/upmcplanetracker/firewalla-unbound-DoT-config/main/check_unbound_conf.sh
+        curl -fo unbound_custom.conf.new https://raw.githubusercontent.com/upmcplanetracker/firewalla-unbound-DoT-config/main/unbound_custom.conf
+        chmod +x check_unbound_conf.sh
+    
+4.  **Adjust** it if you want (cache sizes, IPv6, providers):
     
         # never run sudo apt upgrade as this will break your firewalla
         /home/pi/firewalla/scripts/apt-get.sh install nano
-        nano ~/.firewalla/config/unbound_local/unbound_custom.conf
+        nano unbound_custom.conf.new
     
-4.  **Paste** the contents of [`unbound_custom.conf`](../unbound_custom.conf) into the file and save
-5.  **Test** the config before going live (see [Test the Config Before Restarting](#test-the-config-before-restarting))
+5.  **Test and install** it in one step (see [Test the Config Before Restarting](#test-the-config-before-restarting)):
+    
+        ./check_unbound_conf.sh --install unbound_custom.conf.new
+    
 6.  **Restart** Unbound:
     
         sudo systemctl restart unbound
     
     Or toggle Unbound off/on in the Firewalla app
 
+To change the config later, do the same with a copy: `cp ~/.firewalla/config/unbound_local/unbound_custom.conf ~/unbound_custom.conf.new`, edit the copy, then `./check_unbound_conf.sh --install ~/unbound_custom.conf.new`. To go back to the previous version: `./check_unbound_conf.sh --install ~/unbound_custom.conf.bak`.
+
 * * *
 
 ## Test the Config Before Restarting
 
-Firewalla does not ship `unbound-checkconf`, but you can do the same check by starting a throwaway second Unbound in the foreground on a spare port. It reads the full stock conf and every file in `unbound_local/` exactly as the real one will, and doesn't touch the running resolver:
+Firewalla does not ship `unbound-checkconf`. `check_unbound_conf.sh` does the same check by starting a throwaway second Unbound with the full stock conf and every file in `unbound_local/`, exactly as the real one will read them:
 
-    cd /home/pi/.firewalla/run/unbound
-    sed -e 's/^\s*port: 8953/    port: 18953/' \
-        -e 's|unbound.pid|unbound-test.pid|' \
-        -e 's/control-enable: yes/control-enable: no/' \
-        unbound.conf > /tmp/unbound-test.conf
-    LD_LIBRARY_PATH=$PWD timeout 10 ./unbound -d -c /tmp/unbound-test.conf; echo "exit=$?"
+    ./check_unbound_conf.sh                                # test what is in unbound_local/ now
+    ./check_unbound_conf.sh unbound_custom.conf.new        # test a new version without installing it
+    ./check_unbound_conf.sh --install unbound_custom.conf.new   # test, then install
 
-*   **Good:** no error output; it runs until `timeout` stops it after 10 seconds → `exit=124` (Unbound logs to syslog, so you won't see a startup message here)
-*   **Bad:** prints the file and line number of the error right away → `exit=1`
+*   **OK** (`exit 0`): the configuration loads.
+*   **FAIL** (`exit 1`): prints the file and line of the error. Nothing was changed.
+*   **UNKNOWN / ERROR** (`exit 2`): the test could not run (for example the test port is busy). Nothing was changed.
 
-While it runs you can query it from a second SSH session: `dig example.com @127.0.0.1 -p 18953`.
+What it takes care of, compared with running a second Unbound by hand:
+
+*   It waits until Unbound has **finished loading**, however long that takes with big blocklists (up to `CHECK_TIMEOUT`, 300 s), instead of a fixed 10 s that can end before a broken line deep in a large list is reached.
+*   It runs on its own port (18954, `TEST_PORT=` to change it), pidfile and **copy of the DNSSEC trust anchor** (`root.key`), which Unbound rewrites, so the live resolver's files are never touched.
+*   It always stops the test Unbound, even on Ctrl-C or a dropped SSH session.
+*   `--install` replaces `unbound_custom.conf` through a hidden temp file and a rename, so Unbound never sees a half-written file, and keeps the previous version as `~/unbound_custom.conf.bak`.
 
 * * *
 
@@ -162,7 +176,7 @@ Check that Unbound is running:
 
 To see detailed query activity (temporary):
 
-1.  Change `verbosity: 1` to `verbosity: 4` in `unbound_custom.conf`
+1.  Change `verbosity: 1` to `verbosity: 4` in a copy and install it (see [Installation](#installation))
 2.  Restart Unbound
 3.  Browse websites and check logs: `sudo journalctl -u unbound -f`
 4.  Reset verbosity to `1` (or comment it out) when done
@@ -175,7 +189,7 @@ To see detailed query activity (temporary):
 
 **IPv6 is enabled by default in the stock conf file but the IPv6 resolvers are commented out**. If your network supports IPv6:
 
-1. Uncomment the IPv6 `forward-addr` entries for your chosen providers
+1. Uncomment the IPv6 `forward-addr` entries for your chosen providers (in a copy, installed with `check_unbound_conf.sh --install`)
 2. Restart Unbound
 
 **Important**: Leave `prefer-ip4: no` as-is. The stock conf file already has `prefer-ip6: no`.  When both are set to `no`, Unbound will use the fastest performing DNS server regardless of protocol. If you set one to `yes`, Unbound will stubbornly prefer that protocol even when the other is performing better—which can actually hurt performance.
@@ -226,7 +240,7 @@ Check your total and free RAM first:
 |------|--------|
 | 1 | Note baseline memory: `free -h` and `htop` while browsing |
 | 2 | Start small: `16m` / `32m` |
-| 3 | Increase in steps, restarting Unbound each time |
+| 3 | Increase in steps, installing with `check_unbound_conf.sh --install` and restarting Unbound each time |
 | 4 | After a few days, check Unbound's actual usage: `ps -o rss,cmd -C unbound` (RSS is in KB) |
 
 > **⚠️ Important**: Always monitor memory usage after changes while generating network traffic. If Firewalla starts swapping or services restart, step back down.
@@ -235,7 +249,7 @@ Check your total and free RAM first:
 
 ## Optional Extra Hardening
 
-These are **not** in `unbound_custom.conf` by default. Add any you want to the `server:` section, then [test the config](#test-the-config-before-restarting).
+These are **not** in `unbound_custom.conf` by default. Add any you want to the first `server:` section of a copy, then [test and install it](#test-the-config-before-restarting).
 
     # Cross-check: if this many unexpected replies arrive, Unbound assumes a
     # cache-poisoning attempt and flushes its caches. Caveat: a flush on a
@@ -268,9 +282,11 @@ If Unbound fails after configuration changes, move the custom file out of the in
     mv ~/.firewalla/config/unbound_local/unbound_custom.conf ~/unbound_custom.conf.bak
     sudo systemctl restart unbound
 
-If it still fails, check that every remaining file in `unbound_local/` starts with `server:` (see the include-order note above). As a last resort, `rm -R ~/.firewalla/config/unbound_local/*` restores the default Firewalla configuration, **including removing your blocklists**.
+If it still fails, run `./check_unbound_conf.sh` to see which file and line break it, and check that every file sorting before `unbound_custom.conf` starts with `server:` (see the include-order note above). As a last resort, move everything out of the folder to get Firewalla's default configuration back; the files stay in `~/unbound_local.disabled/` so you can put them back one at a time:
 
-Then run the [config test](#test-the-config-before-restarting) to find the line that's breaking it.
+    mkdir -p ~/unbound_local.disabled
+    mv ~/.firewalla/config/unbound_local/* ~/unbound_local.disabled/
+    sudo systemctl restart unbound
 
 ### Verify DoT is Working
 
@@ -302,11 +318,19 @@ To watch blocks live: `sudo journalctl -u unbound -f -o cat | grep --line-buffer
 *   1.26.1 changes one default: `val-clean-additional` is now off. This config doesn't set it, so there's nothing to do.
 *   `unbound_custom.conf` was trimmed: `harden-referral-path` and `so-reuseport` were removed, settings that are already defaults were dropped, `hide-identity`/`hide-version` were added, and `serve-expired` now has limits (`serve-expired-ttl`, `serve-expired-client-timeout`). See [Optional Extra Hardening](#optional-extra-hardening) for the reasons.
 *   Added a config test, an include-order warning for blocklist users, and RAM-based cache guidance.
+*   `unbound_custom.conf` now ends with a bare `server:` line, so a file sorting after it without its own `server:` line no longer stops Unbound.
+*   Added `check_unbound_conf.sh`: it waits for big blocklists to finish loading, uses its own copy of the trust anchor, and installs a new config atomically. Installing no longer means editing the live file in `unbound_local/`.
 
 * * *
 
 ## User Configuration File
 
-The full, commented config is in [`unbound_custom.conf`](../unbound_custom.conf). Copy it from there, so it's always the current version.
+The full, commented config is in [`unbound_custom.conf`](../unbound_custom.conf). Download it from there (see [Installation](#installation)), so it's always the current version.
+
+* * *
+
+## Tests
+
+`tests/run_tests.sh` checks the config and `check_unbound_conf.sh` against a real Unbound in a fake Firewalla tree (any Linux box with `unbound` and `dns-root-data`; not needed on the Firewalla).
 
 * * *
