@@ -7,7 +7,7 @@ A supplemental Unbound config that enables DNS over TLS (DoT) on your Firewalla,
 > Thanks to [NLnet Labs](https://nlnetlabs.nl/projects/unbound/about/) for Unbound, and to the [DNS Privacy Project](https://dnsprivacy.org/) for the list of public DoT resolvers.
 
 > [!WARNING]
-> **AI-assisted config and docs.** I used Claude heavily to revise this config and README for Unbound 1.26.1. Test it with the [config test](docs/CONFIGURATION.md#test-the-config-before-restarting) before you restart Unbound, and try it on a non-production device first if you can.
+> **AI-assisted config, script and docs.** I used Claude heavily to revise this config, write `check_unbound_conf.sh` and update the docs for Unbound 1.26.1. The quick start tests the config before it goes live; still, try it on a non-production device first if you can.
 
 > [!NOTE]
 > Not affiliated with or endorsed by Firewalla. Use at your own risk. DNS traffic between the upstream resolver and the authoritative root servers stays unencrypted, as it does for virtually all DNS setups.
@@ -18,19 +18,20 @@ SSH into the Firewalla:
 
 ```bash
 mkdir -p ~/.firewalla/config/unbound_local/
-# never run sudo apt upgrade, as it will break your Firewalla
-/home/pi/firewalla/scripts/apt-get.sh install nano
-nano ~/.firewalla/config/unbound_local/unbound_custom.conf
+cd /home/pi
+curl -fO https://raw.githubusercontent.com/upmcplanetracker/firewalla-unbound-DoT-config/main/check_unbound_conf.sh
+curl -fo unbound_custom.conf.new https://raw.githubusercontent.com/upmcplanetracker/firewalla-unbound-DoT-config/main/unbound_custom.conf
+chmod +x check_unbound_conf.sh
+# optional: adjust cache sizes, IPv6 or providers (never run sudo apt upgrade on a Firewalla)
+nano unbound_custom.conf.new
+./check_unbound_conf.sh --install unbound_custom.conf.new
+sudo systemctl restart unbound     # or toggle Unbound off and on in the app
 ```
 
-Paste in the contents of [`unbound_custom.conf`](unbound_custom.conf) and save. Then [test the config](docs/CONFIGURATION.md#test-the-config-before-restarting) and restart Unbound (or toggle it off and on in the Firewalla app):
-
-```bash
-sudo systemctl restart unbound
-```
+`--install` first tests the new file together with everything else in `unbound_local/` on a temporary Unbound, then swaps it in with one rename and keeps the old one as `~/unbound_custom.conf.bak`. If the test fails, nothing changes. Don't edit the file in `unbound_local/` directly: Firewalla can restart Unbound at any time, and a half-finished edit there stops DNS.
 
 > [!IMPORTANT]
-> If you also keep blocklist files in `unbound_local/` (for example from [firewalla-huge-blocklists](https://github.com/upmcplanetracker/firewalla-huge-blocklists)), **every one of them must start with its own `server:` line**, or Unbound won't start. See [Include order](docs/CONFIGURATION.md#background-info).
+> `unbound_custom.conf` ends with a bare `server:` line, so files that sort after it (for example from [firewalla-huge-blocklists](https://github.com/upmcplanetracker/firewalla-huge-blocklists)) load even without a `server:` line of their own. Files that sort *before* it still need one. See [Include order](docs/CONFIGURATION.md#background-info).
 
 ## Documentation
 
