@@ -19,16 +19,14 @@ SSH into the Firewalla:
 ```bash
 mkdir -p ~/.firewalla/config/unbound_local/
 cd /home/pi
-curl -fO https://raw.githubusercontent.com/upmcplanetracker/firewalla-unbound-DoT-config/main/check_unbound_conf.sh
-curl -fo unbound_custom.conf.new https://raw.githubusercontent.com/upmcplanetracker/firewalla-unbound-DoT-config/main/unbound_custom.conf
-chmod +x check_unbound_conf.sh
+curl -fo check.part https://raw.githubusercontent.com/upmcplanetracker/firewalla-unbound-DoT-config/main/check_unbound_conf.sh && chmod +x check.part && mv check.part check_unbound_conf.sh
+curl -fo conf.part https://raw.githubusercontent.com/upmcplanetracker/firewalla-unbound-DoT-config/main/unbound_custom.conf && mv -b conf.part unbound_custom.conf.new
 # optional: adjust cache sizes, IPv6 or providers (never run sudo apt upgrade on a Firewalla)
 nano unbound_custom.conf.new
-./check_unbound_conf.sh --install unbound_custom.conf.new
-sudo systemctl restart unbound     # or toggle Unbound off and on in the app
+./check_unbound_conf.sh --install unbound_custom.conf.new && sudo systemctl restart unbound     # or toggle Unbound off and on in the app
 ```
 
-`--install` first tests the new file together with everything else in `unbound_local/` on a temporary Unbound, then swaps it in with one rename and keeps the old one as `~/unbound_custom.conf.bak`. If the test fails, nothing changes. Don't edit the file in `unbound_local/` directly: Firewalla can restart Unbound at any time, and a half-finished edit there stops DNS.
+`--install` first tests the new file together with everything else in `unbound_local/` on a temporary Unbound, then swaps it in with one rename and keeps the old one as `~/unbound_custom.conf.bak`. If the test fails or the file looks cut off, nothing changes. Updating? This replaces your own settings, so [carry them over first](docs/CONFIGURATION.md#updating). Don't edit the file in `unbound_local/` directly: Firewalla can restart Unbound at any time, and a half-finished edit there stops DNS.
 
 > [!IMPORTANT]
 > `unbound_custom.conf` ends with a bare `server:` line, so files that sort after it (for example from [firewalla-huge-blocklists](https://github.com/upmcplanetracker/firewalla-huge-blocklists)) load even without a `server:` line of their own. Files that sort *before* it still need one. See [Include order](docs/CONFIGURATION.md#background-info).
