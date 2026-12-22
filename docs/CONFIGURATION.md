@@ -123,9 +123,10 @@ The first should return `NOERROR`, the second should return `SERVFAIL`.
 3.  **Download** the config and the test script to `/home/pi` (not into `unbound_local/`, which Unbound loads as soon as it restarts):
     
         cd /home/pi
-        curl -fO https://raw.githubusercontent.com/upmcplanetracker/firewalla-unbound-DoT-config/main/check_unbound_conf.sh
-        curl -fo unbound_custom.conf.new https://raw.githubusercontent.com/upmcplanetracker/firewalla-unbound-DoT-config/main/unbound_custom.conf
-        chmod +x check_unbound_conf.sh
+        curl -fo check.part https://raw.githubusercontent.com/upmcplanetracker/firewalla-unbound-DoT-config/main/check_unbound_conf.sh && chmod +x check.part && mv check.part check_unbound_conf.sh
+        curl -fo conf.part https://raw.githubusercontent.com/upmcplanetracker/firewalla-unbound-DoT-config/main/unbound_custom.conf && mv -b conf.part unbound_custom.conf.new
+    
+    An interrupted download only leaves a `.part` file behind. If you already had an `unbound_custom.conf.new`, it is kept as `unbound_custom.conf.new~`.
     
 4.  **Adjust** it if you want (cache sizes, IPv6, providers):
     
@@ -143,7 +144,13 @@ The first should return `NOERROR`, the second should return `SERVFAIL`.
     
     Or toggle Unbound off/on in the Firewalla app
 
-To change the config later, do the same with a copy: `cp ~/.firewalla/config/unbound_local/unbound_custom.conf ~/unbound_custom.conf.new`, edit the copy, then `./check_unbound_conf.sh --install ~/unbound_custom.conf.new`. To go back to the previous version: `./check_unbound_conf.sh --install ~/unbound_custom.conf.bak`.
+To change the config later, do the same with a copy: `cp ~/.firewalla/config/unbound_local/unbound_custom.conf ~/unbound_custom.conf.new`, edit the copy, then `./check_unbound_conf.sh --install ~/unbound_custom.conf.new`. To go back to the previous version: `./check_unbound_conf.sh --install ~/unbound_custom.conf.bak`. That swaps the two versions, so running it a second time swaps them back.
+
+### Updating
+
+The downloaded file knows nothing about changes you made (cache sizes, IPv6, providers). Before installing it, see what would change and copy your own settings over:
+
+    diff -u ~/.firewalla/config/unbound_local/unbound_custom.conf ~/unbound_custom.conf.new
 
 * * *
 
@@ -157,14 +164,17 @@ Firewalla does not ship `unbound-checkconf`. `check_unbound_conf.sh` does the sa
 
 *   **OK** (`exit 0`): the configuration loads.
 *   **FAIL** (`exit 1`): prints the file and line of the error. Nothing was changed.
-*   **UNKNOWN / ERROR** (`exit 2`): the test could not run (for example the test port is busy). Nothing was changed.
+*   **UNKNOWN / ERROR** (`exit 2`): the test could not run (test port busy, out of memory, another run still going) or the install was refused. This says nothing about your config. Nothing was changed.
+*   **WARNING**: the config loads, but looks cut off, has no DoT forwarders, or has forwarders without `#hostname` (certificate not verified). `--install` refuses the first two, because Unbound would run without DoT and not complain; add `--force` if it is intended.
 
 What it takes care of, compared with running a second Unbound by hand:
 
 *   It waits until Unbound has **finished loading**, however long that takes with big blocklists (up to `CHECK_TIMEOUT`, 300 s), instead of a fixed 10 s that can end before a broken line deep in a large list is reached.
-*   It runs on its own port (18954, `TEST_PORT=` to change it), pidfile and **copy of the DNSSEC trust anchor** (`root.key`), which Unbound rewrites, so the live resolver's files are never touched.
-*   It always stops the test Unbound, even on Ctrl-C or a dropped SSH session.
-*   `--install` replaces `unbound_custom.conf` through a hidden temp file and a rename, so Unbound never sees a half-written file, and keeps the previous version as `~/unbound_custom.conf.bak`.
+*   It runs on its own port (18954, `TEST_PORT=` to change it), pidfile and **copy of the DNSSEC trust anchor** (`root.key`), which Unbound rewrites, so the live resolver's files are never touched. `interface:` lines in `unbound_local/` are left out of the test, because they would make it listen on the live resolver's port; they are the one thing it does not check.
+*   If memory runs out while two Unbounds hold your blocklists, the kernel is told to kill the **test** Unbound, not the running one.
+*   It always stops the test Unbound, even on Ctrl-C or a dropped SSH session. If the script itself is killed, the test Unbound ends on its own 30 s after `CHECK_TIMEOUT`.
+*   `--install` replaces `unbound_custom.conf` through a hidden temp file and a rename, so Unbound never sees a half-written file, and keeps the previous version as `~/unbound_custom.conf.bak`. It installs exactly the bytes it tested, even if you save the file again meanwhile.
+*   `--install` is **safe to repeat**. Installing the same file again leaves the backup alone, and if a power cut interrupts it, the next `--install` completes the backup.
 
 * * *
 
@@ -279,14 +289,19 @@ These are **not** in `unbound_custom.conf` by default. Add any you want to the f
 
 If Unbound fails after configuration changes, move the custom file out of the include path (this keeps any blocklist files you have):
 
-    mv ~/.firewalla/config/unbound_local/unbound_custom.conf ~/unbound_custom.conf.bak
+    mv -b ~/.firewalla/config/unbound_local/unbound_custom.conf ~/unbound_custom.conf.broken
     sudo systemctl restart unbound
 
-If it still fails, run `./check_unbound_conf.sh` to see which file and line break it, and check that every file sorting before `unbound_custom.conf` starts with `server:` (see the include-order note above). As a last resort, move everything out of the folder to get Firewalla's default configuration back; the files stay in `~/unbound_local.disabled/` so you can put them back one at a time:
+`~/unbound_custom.conf.bak` is still the last version that `--install` replaced; `./check_unbound_conf.sh --install ~/unbound_custom.conf.bak` puts it back.
 
-    mkdir -p ~/unbound_local.disabled
-    mv ~/.firewalla/config/unbound_local/* ~/unbound_local.disabled/
+If it still fails, run `./check_unbound_conf.sh` to see which file and line break it, and check that every file sorting before `unbound_custom.conf` starts with `server:` (see the include-order note above). As a last resort, move everything out of the folder to get Firewalla's default configuration back; the files stay in a new `~/unbound_local.disabled.*` folder so you can put them back one at a time:
+
+    d=$(mktemp -d ~/unbound_local.disabled.XXXX) && mv ~/.firewalla/config/unbound_local/* "$d"/
     sudo systemctl restart unbound
+
+### Every Lookup Fails After a Reboot
+
+Check the clock with `date`. If it is far off, no TLS certificate and no DNSSEC signature looks valid, so both DoT and the recursive fallback fail, and an NTP server given by name can't be looked up to fix it. Set the time by hand (`sudo date -s '2026-12-21 12:00'`), restart Unbound, and give your time service at least one plain NTP server by IP address (NTS needs a roughly correct clock itself).
 
 ### Verify DoT is Working
 
@@ -331,6 +346,6 @@ The full, commented config is in [`unbound_custom.conf`](../unbound_custom.conf)
 
 ## Tests
 
-`tests/run_tests.sh` checks the config and `check_unbound_conf.sh` against a real Unbound in a fake Firewalla tree (any Linux box with `unbound` and `dns-root-data`; not needed on the Firewalla).
+`tests/run_tests.sh` checks the config and `check_unbound_conf.sh` against a real Unbound in a fake Firewalla tree (any Linux box with `unbound` and `dns-root-data`, otherwise it exits 77 for "skipped"; not needed on the Firewalla).
 
 * * *

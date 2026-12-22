@@ -7,6 +7,8 @@
 #   ./check_unbound_conf.sh                  test unbound_local/ as it is now
 #   ./check_unbound_conf.sh FILE             test with FILE as unbound_custom.conf
 #   ./check_unbound_conf.sh --install FILE   test, then put FILE in place
+#       --force                              install even if FILE looks cut off
+#                                            or has no DoT forwarders
 #
 # The test Unbound reads Firewalla's stock unbound.conf and every file in
 # unbound_local/ exactly like the real one, but on its own port, with its own
@@ -16,9 +18,11 @@
 #
 # Exit status: 0 = config loads (and FILE was installed with --install),
 #              1 = config does not load (nothing changed),
-#              2 = could not run the test (nothing changed).
+#              2 = could not run the test, or refused (nothing changed),
+#              130 = interrupted.
 #
-# Needs only what Firewalla already has (bash, coreutils, sed, grep). Run it
+# Needs only what Firewalla already has (bash, coreutils, util-linux, sed,
+# grep). Run it
 # as pi; no sudo needed. https://github.com/upmcplanetracker/firewalla-unbound-DoT-config
 
 set -euo pipefail
@@ -36,6 +40,11 @@ BACKUP_FILE="${BACKUP_FILE:-$(dirname "$FW_HOME")/unbound_custom.conf.bak}"
 TEST_PORT="${TEST_PORT:-18954}"
 CHECK_TIMEOUT="${CHECK_TIMEOUT:-300}"
 
+# The version being replaced waits here until the new one is in place. Found
+# at the start of an --install, it means the last one was interrupted.
+BACKUP_PENDING="$(dirname "$BACKUP_FILE")/.$(basename "$BACKUP_FILE").pending"
+STAGE_PREFIX="$(dirname "$UNBOUND_CUSTOM_CONF")/.$(basename "$UNBOUND_CUSTOM_CONF").tmp"
+
 WORK_DIR=""
 TEST_PID=""
 
@@ -51,6 +60,7 @@ cleanup() {
     if [[ -n "$WORK_DIR" && -d "$WORK_DIR" ]]; then
         rm -rf "$WORK_DIR"
     fi
+    rm -f "$STAGE_PREFIX.$$" "$BACKUP_PENDING.$$"
 }
 
 die() {
@@ -59,7 +69,72 @@ die() {
 }
 
 usage() {
-    sed -n '3,20p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '3,23p' "$0" | sed 's/^# \{0,1\}//'
+}
+
+# validate_env - reject settings that would otherwise crash the script, be
+# reported as a broken config, or put the test on the live resolver's port.
+validate_env() {
+    local live_port
+    [[ "$CHECK_TIMEOUT" =~ ^[1-9][0-9]{0,5}$ ]] \
+        || die "CHECK_TIMEOUT must be a whole number of seconds, not '$CHECK_TIMEOUT'"
+    [[ "$TEST_PORT" =~ ^[1-9][0-9]{3,4}$ ]] && (( TEST_PORT >= 1024 && TEST_PORT <= 65535 )) \
+        || die "TEST_PORT must be a port from 1024 to 65535, not '$TEST_PORT'"
+    live_port=$(sed -nE 's/^[[:space:]]*port:[[:space:]]*([0-9]+).*/\1/p' "$UNBOUND_CONF" | tail -n 1)
+    [[ "$TEST_PORT" != "$live_port" ]] \
+        || die "TEST_PORT $TEST_PORT is the running resolver's port - pick another one"
+}
+
+# list_local - identity (name, inode, size, mtime) of every file Unbound
+# loads from unbound_local/, to notice changes made during the test.
+list_local() {
+    local f
+    for f in "$UNBOUND_LOCAL_DIR"/*; do
+        stat -L -c '%n %i %s %y' "$f" 2>/dev/null || true
+    done
+}
+
+# conf_problems FILE - print why FILE looks incomplete, nothing if it is
+# fine. A cut-off download or copy is often still valid Unbound syntax: it
+# loads, but without the DoT forwarders, and DNS silently goes out in
+# plaintext.
+conf_problems() {
+    local text
+    # A '#' only starts a comment at the start of a word (not in IP@853#name).
+    text=$(sed -E 's/(^|[[:space:]])#.*//; s/[[:space:]]+$//; /^$/d' "$1")
+    grep -qE '^[[:space:]]*forward-(tls|ssl)-upstream:[[:space:]]*"?yes' <<< "$text" \
+        && grep -qE '^[[:space:]]*forward-(addr|host):' <<< "$text" \
+        || echo "it has no DoT forwarders (forward-tls-upstream: yes plus forward-addr:), so DNS would not be encrypted"
+    [[ "$(tail -n 1 <<< "$text")" =~ ^[[:space:]]*server:$ ]] \
+        || echo "it does not end with the bare 'server:' line, so it may be cut off"
+}
+
+# warn_unauthenticated FILE - forwarders without '#hostname' are encrypted,
+# but Unbound does not check who is answering.
+warn_unauthenticated() {
+    local lines
+    lines=$(grep -nE '^[[:space:]]*forward-addr:[[:space:]]*"?[^[:space:]#"]+"?([[:space:]]|$)' "$1") || return 0
+    echo "WARNING: no '#hostname' on these forwarders, so their certificate is not verified:" >&2
+    sed 's/^/    line /' <<< "$lines" >&2
+}
+
+# add_test_file FILE LINK - add FILE to the test's unbound_local/. Whatever
+# the glob matches goes in, also a folder or a dangling link: the real
+# Unbound does not start with those, so the test has to fail on them too.
+add_test_file() {
+    local file="$1" link="$2" bind='(^|[[:space:]])(interface|ip-address):'
+    if [[ -e "$file" && ! -r "$file" ]]; then
+        die "$file is not readable by $(id -un), so it can't be tested"
+    fi
+    if [[ -f "$file" ]] && grep -qE "$bind" "$file"; then
+        # Listen addresses (they can carry their own @port) belong to the
+        # running resolver. Blank them; line numbers stay the same.
+        sed -E -e "s/${bind}[[:space:]]*[^[:space:]]+/\\1/g" \
+            -e 's/(^|[[:space:]])interface-(action|view|tag|tag-action|tag-data):.*/\1/' \
+            "$file" > "$link" || die "could not write $link"
+    else
+        ln -s "$file" "$link" || die "could not write $link"
+    fi
 }
 
 # build_test_conf CANDIDATE - write $WORK_DIR/unbound.conf: the stock conf
@@ -67,36 +142,37 @@ usage() {
 # (if any) stands in for unbound_custom.conf.
 build_test_conf() {
     local candidate="$1" proposed="$WORK_DIR/unbound_local" conf="$WORK_DIR/unbound.conf" f
-    mkdir -p "$proposed"
-    shopt -s nullglob
+    mkdir -p "$proposed" || die "could not write to $WORK_DIR"
     # Unbound's "include: dir/*" skips dot files, so the copy does too.
     for f in "$UNBOUND_LOCAL_DIR"/*; do
-        [[ -f "$f" ]] || continue
         [[ -n "$candidate" && "$f" == "$UNBOUND_CUSTOM_CONF" ]] && continue
-        ln -s "$f" "$proposed/$(basename "$f")"
+        add_test_file "$f" "$proposed/$(basename "$f")"
     done
-    shopt -u nullglob
     if [[ -n "$candidate" ]]; then
-        ln -s "$candidate" "$proposed/$(basename "$UNBOUND_CUSTOM_CONF")"
+        add_test_file "$candidate" "$proposed/$(basename "$UNBOUND_CUSTOM_CONF")"
     fi
 
     # Own copy of the trust anchor: Unbound rewrites this file, and the
     # live resolver's copy must not be touched.
-    if [[ -f "$UNBOUND_RUN_DIR/root.key" ]]; then
-        cp "$UNBOUND_RUN_DIR/root.key" "$WORK_DIR/root.key"
+    if grep -qE '^[[:space:]]*auto-trust-anchor-file:' "$UNBOUND_CONF"; then
+        [[ -s "$UNBOUND_RUN_DIR/root.key" ]] \
+            || die "$UNBOUND_RUN_DIR/root.key is missing or empty. No Unbound can start without it, whatever is in unbound_local/"
+        cp "$UNBOUND_RUN_DIR/root.key" "$WORK_DIR/root.key" || die "could not copy root.key to $WORK_DIR"
     fi
     sed -E \
         -e "s|^([[:space:]]*include:[[:space:]]*\"?)$UNBOUND_LOCAL_DIR/?\*|\1$proposed/*|" \
         -e "s|^([[:space:]]*auto-trust-anchor-file:).*|\1 \"$WORK_DIR/root.key\"|" \
-        "$UNBOUND_CONF" > "$conf"
+        "$UNBOUND_CONF" > "$conf" || die "could not write $conf"
     grep -qF "$proposed/*" "$conf" \
         || die "no 'include: $UNBOUND_LOCAL_DIR/*' line in $UNBOUND_CONF - has Firewalla changed its layout?"
     # Appended last so nothing in unbound_local/ can make the test clash
-    # with the running resolver.
-    cat >> "$conf" << EOF
+    # with the running resolver. so-reuseport (on by default) would let two
+    # Unbounds share a port and split the queries instead of failing.
+    cat >> "$conf" << EOF || die "could not write $conf"
 
 server:
     port: $TEST_PORT
+    so-reuseport: no
     pidfile: "$WORK_DIR/unbound.pid"
     use-syslog: no
     logfile: ""
@@ -109,20 +185,38 @@ EOF
 # ("start of service") or exited with an error.
 run_test() {
     local log="$WORK_DIR/output.log" elapsed=0 rc=0
-    LD_LIBRARY_PATH="$UNBOUND_RUN_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
-        "$UNBOUND_BIN" -d -c "$WORK_DIR/unbound.conf" > "$log" 2>&1 &
+    # - oom_score_adj: if memory runs out, the kernel should kill this
+    #   Unbound, not the running resolver.
+    # - timeout -k: Unbound can swallow a SIGTERM while it starts, and if this
+    #   script is SIGKILLed nobody else stops the test Unbound.
+    (
+        { echo 1000 > /proc/self/oom_score_adj; } 2>/dev/null || true
+        exec timeout -k 2 "$((CHECK_TIMEOUT + 30))" \
+            env LD_LIBRARY_PATH="$UNBOUND_RUN_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+            "$UNBOUND_BIN" -d -c "$WORK_DIR/unbound.conf"
+    ) > "$log" 2>&1 9<&- &
     TEST_PID=$!
     echo "Testing with a temporary Unbound on port $TEST_PORT (the running resolver is not touched)..."
     while (( elapsed < CHECK_TIMEOUT )); do
         if ! kill -0 "$TEST_PID" 2>/dev/null; then
             wait "$TEST_PID" || rc=$?
             TEST_PID=""
-            echo "FAIL: the configuration does not load (unbound exited with $rc):"
-            grep -viE '\] (info|debug|notice):' "$log" | tail -n 15 | sed 's/^/    /'
+            case "$rc" in
+                126|127)
+                    echo "ERROR: could not run $UNBOUND_BIN (is Firewalla updating it?):"
+                    tail -n 5 "$log" | sed 's/^/    /'
+                    return 2 ;;
+                137|143)
+                    echo "ERROR: the test Unbound was killed (exit $rc), most likely because memory ran out."
+                    echo "    This says nothing about the config. Check 'free -h' and 'sudo dmesg | tail'."
+                    return 2 ;;
+            esac
             if grep -qiE 'address already in use|can.t bind' "$log"; then
-                echo "    Port $TEST_PORT is busy. Run again with TEST_PORT=<free port>."
+                echo "ERROR: port $TEST_PORT is busy. Run again with TEST_PORT=<free port>."
                 return 2
             fi
+            echo "FAIL: the configuration does not load (unbound exited with $rc):"
+            grep -viE '\] (info|debug|notice):' "$log" | tail -n 15 | sed 's/^/    /'
             return 1
         fi
         if grep -q 'start of service' "$log"; then
@@ -137,40 +231,72 @@ run_test() {
     return 2
 }
 
-# install_candidate CANDIDATE - back up the current unbound_custom.conf and
-# replace it with CANDIDATE through a hidden temp file + rename, so Unbound
-# (which Firewalla can restart at any time) only ever sees the old or the
-# complete new file.
-install_candidate() {
-    local candidate="$1" tmp
-    # Work from a private copy: the candidate may be the backup file itself
-    # (restoring ~/unbound_custom.conf.bak), which is overwritten below.
-    cp "$candidate" "$WORK_DIR/candidate" || die "could not read $candidate - nothing changed"
-    candidate="$WORK_DIR/candidate"
-    if [[ -f "$UNBOUND_CUSTOM_CONF" ]]; then
-        tmp="$(dirname "$BACKUP_FILE")/.$(basename "$BACKUP_FILE").tmp.$$"
-        if ! { cp -p "$UNBOUND_CUSTOM_CONF" "$tmp" && mv -f "$tmp" "$BACKUP_FILE"; }; then
-            rm -f "$tmp"
-            die "could not back up $UNBOUND_CUSTOM_CONF to $BACKUP_FILE - nothing changed"
-        fi
-        echo "Previous version saved to $BACKUP_FILE"
+# copy_synced FROM TO - copy FROM to TO and flush it to disk, so that a later
+# rename can't leave an empty file behind after a power cut.
+copy_synced() {
+    cp "$1" "$2" && chmod 0644 "$2" && sync "$2"
+}
+
+# finish_interrupted - complete the backup of an --install that was cut off
+# (power loss, SIGKILL) between its two renames.
+finish_interrupted() {
+    rm -f "$STAGE_PREFIX".* "$BACKUP_PENDING".*
+    [[ -f "$BACKUP_PENDING" ]] || return 0
+    if cmp -s "$BACKUP_PENDING" "$UNBOUND_CUSTOM_CONF"; then
+        rm -f "$BACKUP_PENDING"     # cut off before the new file went in
+    else
+        mv -fT "$BACKUP_PENDING" "$BACKUP_FILE" || die "could not write $BACKUP_FILE - nothing changed"
+        echo "An earlier --install was interrupted; the version it replaced is now in $BACKUP_FILE"
     fi
-    tmp="$UNBOUND_LOCAL_DIR/.$(basename "$UNBOUND_CUSTOM_CONF").tmp.$$"
-    if ! { cp "$candidate" "$tmp" && chmod 0644 "$tmp" && mv -f "$tmp" "$UNBOUND_CUSTOM_CONF"; }; then
-        rm -f "$tmp"
+}
+
+# install_candidate CANDIDATE - replace unbound_custom.conf with CANDIDATE (the
+# private copy that was tested) and keep the current one as the backup.
+# Everything is written and flushed first; what remains is two renames, so
+# Unbound (which Firewalla can restart at any time) only ever sees the old or
+# the complete new file, and no version is lost wherever this is cut off.
+install_candidate() {
+    local candidate="$1" stage="$STAGE_PREFIX.$$" had_previous=false
+    finish_interrupted
+    if cmp -s "$candidate" "$UNBOUND_CUSTOM_CONF"; then
+        # Backing up now would overwrite the real previous version.
+        echo "Already installed: $UNBOUND_CUSTOM_CONF has the same content. $BACKUP_FILE was left alone."
+        echo "If Unbound was not restarted since: sudo systemctl restart unbound"
+        return 0
+    fi
+    [[ ! -d "$BACKUP_FILE" && ! -d "$UNBOUND_CUSTOM_CONF" ]] \
+        || die "$BACKUP_FILE or $UNBOUND_CUSTOM_CONF is a folder - nothing changed"
+    copy_synced "$candidate" "$stage" || die "could not write $stage - nothing changed"
+
+    trap '' INT TERM HUP
+    if [[ -f "$UNBOUND_CUSTOM_CONF" ]]; then
+        had_previous=true
+        copy_synced "$UNBOUND_CUSTOM_CONF" "$BACKUP_PENDING.$$" \
+            && mv -fT "$BACKUP_PENDING.$$" "$BACKUP_PENDING" \
+            && sync "$(dirname "$BACKUP_PENDING")" \
+            || die "could not back up $UNBOUND_CUSTOM_CONF - nothing changed"
+    fi
+    if ! mv -fT "$stage" "$UNBOUND_CUSTOM_CONF"; then
+        rm -f "$BACKUP_PENDING"
         die "could not write $UNBOUND_CUSTOM_CONF - nothing changed"
     fi
-    sync 2>/dev/null || true
+    sync "$UNBOUND_LOCAL_DIR" || true
+    if [[ "$had_previous" == "true" ]]; then
+        mv -fT "$BACKUP_PENDING" "$BACKUP_FILE" \
+            || die "$UNBOUND_CUSTOM_CONF was installed, but the previous version could not be moved from $BACKUP_PENDING to $BACKUP_FILE"
+        echo "Previous version saved to $BACKUP_FILE"
+    fi
     echo "Installed $UNBOUND_CUSTOM_CONF"
     echo "Now restart Unbound: sudo systemctl restart unbound"
 }
 
 main() {
-    local install=false candidate="" rc=0
+    local install=false force=false in_place=false candidate="" source="" problems="" before="" rc=0
     while [[ $# -gt 0 ]]; do
         case "$1" in
             -h|--help) usage; exit 0 ;;
             --install) install=true; shift ;;
+            --force) force=true; shift ;;
             -*) usage >&2; exit 2 ;;
             *) [[ -z "$candidate" ]] || { usage >&2; exit 2; }; candidate="$1"; shift ;;
         esac
@@ -183,6 +309,7 @@ main() {
         [[ -s "$candidate" ]] || die "$candidate is empty"
         candidate=$(readlink -f "$candidate")
         if [[ "$candidate" == "$(readlink -f "$UNBOUND_CUSTOM_CONF" 2>/dev/null || true)" ]]; then
+            [[ "$install" == "true" ]] && in_place=true
             install=false
             candidate=""
         elif [[ "$(dirname "$candidate")" == "$(readlink -f "$UNBOUND_LOCAL_DIR")" \
@@ -194,10 +321,37 @@ main() {
         || die "$UNBOUND_BIN or $UNBOUND_CONF not found - is Unbound selected as the resolver in the Firewalla app?"
     [[ -d "$UNBOUND_LOCAL_DIR" ]] || die "$UNBOUND_LOCAL_DIR does not exist (mkdir -p it first)"
 
+    validate_env
+
+    # One run at a time: two would fight over TEST_PORT and the backup. The
+    # lock is on the folder itself, so there is no lock file to go stale.
+    exec 9< "$UNBOUND_LOCAL_DIR" || die "$UNBOUND_LOCAL_DIR is not readable"
+    flock -n 9 || die "another check_unbound_conf.sh is still running"
+
     trap cleanup EXIT
     trap 'exit 130' INT TERM HUP
-    WORK_DIR=$(mktemp -d "${TMPDIR:-/tmp}/check_unbound_conf.XXXXXX")
+    WORK_DIR=$(mktemp -d "${TMPDIR:-/tmp}/check_unbound_conf.XXXXXX") \
+        || die "could not create a temporary folder in ${TMPDIR:-/tmp}"
 
+    source="${candidate:-$UNBOUND_CUSTOM_CONF}"
+    if [[ -n "$candidate" ]]; then
+        # Test and install the same bytes, even if FILE is edited meanwhile.
+        cp "$candidate" "$WORK_DIR/candidate" || die "could not copy $candidate to $WORK_DIR"
+        candidate="$WORK_DIR/candidate"
+    fi
+    if [[ -r "${candidate:-$source}" ]]; then
+        problems=$(conf_problems "${candidate:-$source}")
+        warn_unauthenticated "${candidate:-$source}"
+    fi
+    if [[ -n "$problems" ]]; then
+        echo "WARNING: $source looks incomplete:" >&2
+        sed 's/^/    /' <<< "$problems" >&2
+        if [[ "$install" == "true" && "$force" != "true" ]]; then
+            die "not installed. Download or copy it again, or add --force if this is what you want."
+        fi
+    fi
+
+    before=$(list_local)
     build_test_conf "$candidate"
     run_test || rc=$?
     if (( rc != 0 )); then
@@ -205,7 +359,11 @@ main() {
         exit "$rc"
     fi
     if [[ "$install" == "true" ]]; then
+        [[ "$(list_local)" == "$before" ]] \
+            || die "files in $UNBOUND_LOCAL_DIR changed during the test (blocklist update?), so this combination is untested. Nothing was installed, run it again."
         install_candidate "$candidate"
+    elif [[ "$in_place" == "true" ]]; then
+        echo "$source is the live file, so there is nothing to install."
     fi
 }
 
