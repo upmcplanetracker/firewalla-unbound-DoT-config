@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    # A container, because Ubuntu's AppArmor profile keeps Unbound out of the test folder.
+    container: ubuntu:${{ matrix.ubuntu }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        ubuntu: ["22.04", "26.04"] # Firewalla's base system, newest Unbound
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install tools
+        run: apt-get update && apt-get install -y --no-install-recommends unbound dns-root-data procps shellcheck
+      - name: ShellCheck
+        run: shellcheck -S warning check_unbound_conf.sh tests/run_tests.sh
+      - name: Tests
+        # Exits 77 (skipped) if Unbound is missing, which fails this step.
+        run: bash tests/run_tests.sh
