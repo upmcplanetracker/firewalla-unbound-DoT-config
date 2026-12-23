@@ -27,7 +27,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install tools
-        run: apt-get update && apt-get install -y --no-install-recommends unbound dns-root-data procps shellcheck
+        run: apt-get update && apt-get install -y --no-install-recommends unbound dns-root-data ca-certificates procps shellcheck
       - name: ShellCheck
         run: shellcheck -S warning check_unbound_conf.sh tests/run_tests.sh
       - name: Tests
