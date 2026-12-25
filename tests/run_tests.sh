@@ -221,6 +221,21 @@ sed 's/@853#.*/@853/' "$REPO_DIR/unbound_custom.conf" > "$T/noname.conf"
 run_check "$T/noname.conf"
 check "forwarders without #hostname: warning" grep -q "certificate is not verified" <<< "$OUT"
 
+# unwanted-reply-threshold: harmful up to 1.26.1, in whichever file it is.
+# shellcheck disable=SC2016  # expanded by the fake binary
+as_version() { fake_unbound "[[ \$1 == -V ]] && { echo 'Version $1'; exit; }" "exec '$(command -v unbound)' \"\$@\""; }
+printf 'server:\n    unwanted-reply-threshold: 10000\n' > "$LOCAL/a_mine.conf"
+as_version 1.26.1; run_env UNBOUND_BIN="$T/fake" --
+check "unwanted-reply-threshold on 1.26.1: warning, config still loads" bash -c "[ $RC -eq 0 ] && grep -q CVE-2026-109125 <<< '${OUT//\'/}'"
+as_version 1.26.2; run_env UNBOUND_BIN="$T/fake" --
+check "unwanted-reply-threshold on 1.26.2: fixed there, no warning" bash -c "! grep -q CVE-2026-109125 <<< '${OUT//\'/}'"
+printf 'server:\n    unwanted-reply-threshold: 0\n' > "$LOCAL/z_mine.conf"
+as_version 1.26.1; run_env UNBOUND_BIN="$T/fake" --
+check "turned off again by a later file: no warning" bash -c "! grep -q CVE-2026-109125 <<< '${OUT//\'/}'"
+rm -f "$LOCAL/a_mine.conf" "$LOCAL/z_mine.conf"
+run_env UNBOUND_BIN="$T/fake" --
+check "not set: no warning" bash -c "! grep -q CVE-2026-109125 <<< '${OUT//\'/}'"
+
 # Running the same install again keeps the real previous version.
 cp "$LOCAL/unbound_custom.conf" "$T/v1"
 sed 's/verbosity: 1/verbosity: 3/' "$T/v1" > "$T/v2"

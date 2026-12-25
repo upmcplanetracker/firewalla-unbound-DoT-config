@@ -105,8 +105,8 @@ This configuration tells Unbound to forward all DNS queries with encryption to t
 
 **DNSSEC**: Firewalla's Unbound already has DNSSEC validation enabled. You don't need to add anything to this config. Verify it's working with:
 
-    dig sigok.verteiltesysteme.net @127.0.0.1 -p 8953
-    dig sigfail.verteiltesysteme.net @127.0.0.1 -p 8953
+    dig sigok.ippacket.stream @127.0.0.1 -p 8953
+    dig sigfail.ippacket.stream @127.0.0.1 -p 8953
     
 
 The first should return `NOERROR`, the second should return `SERVFAIL`.
@@ -165,7 +165,7 @@ Firewalla does not ship `unbound-checkconf`. `check_unbound_conf.sh` does the sa
 *   **OK** (`exit 0`): the configuration loads.
 *   **FAIL** (`exit 1`): prints the file and line of the error. Nothing was changed.
 *   **UNKNOWN / ERROR** (`exit 2`): the test could not run (test port busy, out of memory, another run still going) or the install was refused. This says nothing about your config. Nothing was changed.
-*   **WARNING**: the config loads, but looks cut off, has no DoT forwarders, or has forwarders without `#hostname` (certificate not verified). `--install` refuses the first two, because Unbound would run without DoT and not complain; add `--force` if it is intended.
+*   **WARNING**: the config loads, but looks cut off, has no DoT forwarders, has forwarders without `#hostname` (certificate not verified), or sets [`unwanted-reply-threshold`](#optional-extra-hardening). `--install` refuses the first two, because Unbound would run without DoT and not complain; add `--force` if it is intended.
 
 What it takes care of, compared with running a second Unbound by hand:
 
@@ -261,11 +261,6 @@ Check your total and free RAM first:
 
 These are **not** in `unbound_custom.conf` by default. Add any you want to the first `server:` section of a copy, then [test and install it](#test-the-config-before-restarting).
 
-    # Cross-check: if this many unexpected replies arrive, Unbound assumes a
-    # cache-poisoning attempt and flushes its caches. Caveat: a flush on a
-    # busy network briefly costs you every cached answer.
-    unwanted-reply-threshold: 10000
-
     # Use DNSSEC NSEC/NSEC3 records to answer for names that provably don't
     # exist without asking upstream again. Fewer queries leave the box.
     aggressive-nsec: yes
@@ -273,11 +268,14 @@ These are **not** in `unbound_custom.conf` by default. Add any you want to the f
     # Track more upstream servers' RTT/EDNS data. Costs a little memory.
     infra-cache-numhosts: 10000
 
+> **Did you add `unwanted-reply-threshold` from an earlier version of this page? Take it out.** It was suggested here as protection against cache poisoning. Up to and including Unbound 1.26.1, which Firewalla ships, it does the opposite: an attacker can make Unbound flush its cache and learn from that which port a query uses, which makes poisoning feasible ([CVE-2026-109125](https://nlnetlabs.nl/projects/unbound/security-advisories/)). Without the setting (Unbound's default) the attack doesn't work. `check_unbound_conf.sh` warns if it finds it.
+
 **Settings removed from earlier versions of this config and why** (don't add them back):
 
 | Setting | Why it was removed |
 |---------|--------------------|
 | `harden-referral-path: yes` | Marked experimental and off by default in Unbound's docs. It adds extra queries to authoritative servers and can cause SERVFAILs, which hurts most on the recursive fallback path. |
+| `unwanted-reply-threshold: 10000` | Was only ever optional. Makes cache poisoning easier on Unbound up to 1.26.1, see above. |
 | `so-reuseport: yes` | Does nothing with Firewalla's `num-threads: 1`. |
 | `qname-minimisation: yes`, `harden-below-nxdomain: yes`, `jostle-timeout: 200` | Already Unbound's defaults in 1.26.1, so setting them changes nothing. |
 

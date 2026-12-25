@@ -118,6 +118,23 @@ warn_unauthenticated() {
     sed 's/^/    line /' <<< "$lines" >&2
 }
 
+# warn_reply_threshold - unwanted-reply-threshold helps an attacker on Unbound
+# up to 1.26.1 (CVE-2026-109125: the cache flush it triggers gives away the
+# port of a query). Looks at everything the test loads; the last value counts.
+warn_reply_threshold() {
+    local version value
+    value=$(cat "$WORK_DIR"/unbound_local/* 2>/dev/null | grep -E '^[[:space:]]*unwanted-reply-threshold:' \
+        | tail -n 1 | grep -oE '[0-9]+') || value=0
+    [[ ! "$value" =~ ^0*$ ]] || return 0
+    version=$(LD_LIBRARY_PATH="$UNBOUND_RUN_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+        timeout -k 1 10 "$UNBOUND_BIN" -V 2>/dev/null | sed -nE '1s/^Version ([0-9]+\.[0-9]+\.[0-9]+).*/\1/p') || true
+    if [[ -n "$version" && "$(printf '%s\n' "$version" 1.26.2 | sort -V | head -n 1)" == 1.26.2 ]]; then
+        return 0    # 1.26.2 or later
+    fi
+    echo "WARNING: unwanted-reply-threshold is set. On Unbound ${version:-up to 1.26.1} it makes cache poisoning easier, not harder" >&2
+    echo "    (CVE-2026-109125, fixed in 1.26.2). Remove that line; Unbound's default is off." >&2
+}
+
 # add_test_file FILE LINK - add FILE to the test's unbound_local/. Whatever
 # the glob matches goes in, also a folder or a dangling link: the real
 # Unbound does not start with those, so the test has to fail on them too.
@@ -353,6 +370,7 @@ main() {
 
     before=$(list_local)
     build_test_conf "$candidate"
+    warn_reply_threshold
     run_test || rc=$?
     if (( rc != 0 )); then
         [[ "$install" == "true" ]] && echo "Nothing was installed."
