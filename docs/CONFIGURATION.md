@@ -99,9 +99,9 @@ This configuration tells Unbound to forward all DNS queries with encryption to t
 
 *   **`forward-tls-upstream: yes`** — This is the magic line. It tells Unbound to encrypt every forwarded query using TLS.
 *   **`forward-addr: IP@PORT#HOSTNAME`** — These are your upstream DoT servers. The `#HOSTNAME` part is critical—Unbound uses it to validate the server's TLS certificate, ensuring you're actually talking to Cloudflare, Google, Quad9, etc. and not some imposter.
-*   **`forward-first: yes`** — Try the DoT forwarders first. If _all_ of them are unreachable (rare, but possible), Unbound falls back to acting as a traditional plaintext recursive resolver. Your internet keeps working. When DoT becomes available again it will switch back to that.
+*   **`forward-first: yes`** — Try the DoT forwarders first. If _all_ of them are unreachable (rare, but possible), Unbound falls back to acting as a traditional plaintext recursive resolver. Your internet keeps working. When DoT becomes available again it will switch back to that. Rather have no DNS than unencrypted DNS? See [Never fall back to plaintext](#never-fall-back-to-plaintext).
 
-**Smart Server Selection**: Unbound doesn't just pick the first server in the list. It measures response times and automatically routes your queries to the fastest, most reliable server at any given moment.
+**Server selection**: Unbound doesn't use the servers in order, and it doesn't pick the fastest one either. It measures response times, spreads your queries at random over the servers that answer reasonably fast, and avoids those that are slow or down. (In a test with forwarders 5, 60 and 150 ms away, the first two got half of the queries each.) So **every provider you list sees a share of your lookups**. If you want only one to see them, keep only that provider's `forward-addr` lines.
 
 **DNSSEC**: Firewalla's Unbound already has DNSSEC validation enabled. You don't need to add anything to this config. Verify it's working with:
 
@@ -202,7 +202,7 @@ To see detailed query activity (temporary):
 1. Uncomment the IPv6 `forward-addr` entries for your chosen providers (in a copy, installed with `check_unbound_conf.sh --install`)
 2. Restart Unbound
 
-**Important**: Leave `prefer-ip4: no` as-is. The stock conf file already has `prefer-ip6: no`.  When both are set to `no`, Unbound will use the fastest performing DNS server regardless of protocol. If you set one to `yes`, Unbound will stubbornly prefer that protocol even when the other is performing better—which can actually hurt performance.
+**Important**: Leave `prefer-ip4: no` as-is. The stock conf file already has `prefer-ip6: no`.  When both are set to `no`, Unbound treats IPv4 and IPv6 servers alike. If you set one to `yes`, Unbound will stubbornly prefer that protocol even when the other is performing better—which can actually hurt performance.
 
 **If you don't have IPv6**, you don't need to change anything. Don't uncomment the IPv6 servers without working IPv6 — Unbound will waste time timing out on them.
 
@@ -216,6 +216,14 @@ Additional providers:
 *   **NextDNS**: `45.90.28.0@853#dns.nextdns.io` / `45.90.30.0@853#dns.nextdns.io`
 
 More servers: [DNS Privacy Project](https://dnsprivacy.org/public_resolvers/#dns-over-tls-dot)
+
+### Never Fall Back to Plaintext
+
+With `forward-first: yes`, someone who can block port 853 on your line can make your DNS go out unencrypted. To rule that out, set this in the `forward-zone:` of a copy and [install it](#installation):
+
+    forward-first: no
+
+Every lookup then fails (`SERVFAIL`) while no DoT server can be reached, for the whole network. Your time service needs a server given by IP address in that case, because a clock that is far off stops DoT too (see [Every lookup fails after a reboot](#every-lookup-fails-after-a-reboot)).
 
 * * *
 
@@ -301,6 +309,14 @@ If it still fails, run `./check_unbound_conf.sh` to see which file and line brea
 
 Check the clock with `date`. If it is far off, no TLS certificate and no DNSSEC signature looks valid, so both DoT and the recursive fallback fail, and an NTP server given by name can't be looked up to fix it. Set the time by hand (`sudo date -s '2026-12-21 12:00'`), restart Unbound, and give your time service at least one plain NTP server by IP address (NTS needs a roughly correct clock itself).
 
+### Plex or Another App Can't Find Its Server on the LAN
+
+The stock conf removes private addresses (`192.168.x.x`, `10.x.x.x`, ...) from the answers of public DNS names. That stops DNS rebinding attacks, but some apps rely on such names: Plex uses `*.plex.direct` for direct connections at home. Allow the domain, in a copy that you [install](#installation):
+
+    private-domain: "plex.direct"
+
+The line is in `unbound_custom.conf`, commented out. Only add domains you trust: whoever runs one can point its names at devices on your LAN.
+
 ### Verify DoT is Working
 
     # Unbound should hold TLS connections to your forwarders on port 853
@@ -314,6 +330,8 @@ Check the clock with `date`. If it is far off, no TLS certificate and no DNSSEC 
 * * *
 
 ## Monitoring
+
+For a dashboard of what is blocked, by which list and for which device, see [firewalla-unbound-blocktop](https://github.com/upmcplanetracker/firewalla-unbound-blocktop). Its logging add-on (`use-syslog: no`) sends Unbound's log to `/log/blocktop/blocks.log`, and then the `journalctl` commands on this page show nothing new. Use `cat /log/blocktop/blocks.log` in place of `sudo journalctl -u unbound --since … --no-pager`, and `tail -F /log/blocktop/blocks.log` in place of `sudo journalctl -u unbound -f`.
 
 To see the top 40 blocks over the past week: `sudo journalctl -u unbound --since "7 days ago" --no-pager | grep always_null | awk '{for(i=1;i<=NF;i++) if($i=="info:") print $(i+1)}' | sort | uniq -c | sort -nr | head -n 40`
 

@@ -44,7 +44,9 @@ Everything else is in **[docs/CONFIGURATION.md](docs/CONFIGURATION.md)**:
 ## Related Firewalla repos
 
 - [Adding Huge Blocklists to FW via Unbound](https://github.com/upmcplanetracker/firewalla-huge-blocklists)
-- [Replacing FW Timekeeper with NTS via ntpd-rs](https://github.com/upmcplanetracker/ntpd-rs-nts-for-firewalla)
+- [Dashboard of what Unbound blocks, per list and device](https://github.com/upmcplanetracker/firewalla-unbound-blocktop)
+- [Replacing FW Timekeeper with NTS via ntpd-rs](https://github.com/upmcplanetracker/ntpd-rs-nts-for-firewalla) and its [dashboard](https://github.com/upmcplanetracker/firewalla-nts-top)
+- [Modern-only SSH crypto on Firewalla](https://github.com/upmcplanetracker/firewalla-ssh-hardening)
 
 ## Hobby project
 
