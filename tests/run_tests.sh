@@ -294,6 +294,90 @@ check "second run at the same time: refused" [ "$RC" -eq 2 ]
 kill "$locker"; pkill -P "$locker"; wait "$locker" 2>/dev/null
 until flock -n "$LOCAL" true; do sleep 0.2; done
 
+# --status: a DoT server of our own (Unbound with a certificate for dot.test), and servers with
+# every kind of problem.
+S="$T/status"
+mkdir -p "$S/local"
+openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=dot.test -addext subjectAltName=DNS:dot.test \
+    -keyout "$S/key.pem" -out "$S/cert.pem" 2> /dev/null
+cat > "$S/dot.conf" << EOF
+server:
+    username: ""
+    chroot: ""
+    directory: "$S"
+    pidfile: "$S/dot.pid"
+    interface: 127.0.0.1@18853
+$(grep -q '^0*1 ' /proc/net/if_inet6 2> /dev/null && echo "    interface: ::1@18853")
+    interface: 127.0.0.1@18854
+    interface: 127.0.0.1@18855
+    tls-port: 18853
+    tls-service-key: "$S/key.pem"
+    tls-service-pem: "$S/cert.pem"
+    access-control: 127.0.0.0/8 allow
+    access-control: ::1/128 allow
+    use-syslog: no
+    local-zone: "example.com." redirect
+    local-data: "example.com. A 192.0.2.1"
+remote-control:
+    control-enable: no
+EOF
+unbound -d -c "$S/dot.conf" > "$S/dot.log" 2>&1 &
+dot_pid=$!
+python3 -c '' 2> /dev/null && silent=true || silent=false
+sleep 1
+# status_with LINES... - a DoT conf with these forward-addr lines; sets RC and OUT.
+status_with() {
+    {
+        printf 'server:\n    tls-cert-bundle: "%s"\n' "$S/cert.pem"
+        printf 'forward-zone:\n    name: "."\n    forward-first: yes\n    forward-tls-upstream: yes\n'
+        printf '    # forward-addr: 192.0.2.9@853#commented.out\n'
+        [[ $# -eq 0 ]] || printf '    forward-addr: %s\n' "$@"
+        echo "server:"
+    } > "$S/local/unbound_custom.conf"
+    OUT=$(env FW_HOME="$FW" UNBOUND_LOCAL_DIR="$S/local" UNBOUND_BIN="$(command -v unbound)" STATUS_TIMEOUT=2 TMPDIR="$T" \
+        UNBOUND_CONF="${CONF:-$S/stock.conf}" bash "$CHECK" --status 2>&1)
+    RC=$?
+}
+sed 's/port: 8953/port: 18855/' "$RUN/unbound.conf" > "$S/stock.conf"   # "the running resolver"
+# Containers often have no IPv6, not even ::1.
+grep -q '^0*1 ' /proc/net/if_inet6 2> /dev/null && v6="::1@18853#dot.test  # a comment" || v6=""
+status_with "127.0.0.1@18853#dot.test" ${v6:+"$v6"}
+check "status: all servers answer: exit 0" [ "$RC" -eq 0 ]
+check "status: version" grep -qE '^Unbound: +[0-9]+\.[0-9]+\.[0-9]+ ' <<< "$OUT"
+check "status: the running resolver answers" grep -qE '^Resolver: +answers on port 18855 \([0-9]+ ms\)' <<< "$OUT"
+check "status: IPv4 server" grep -qE '^  127\.0\.0\.1@18853#dot\.test +ok, [0-9]+ ms$' <<< "$OUT"
+[[ -z "$v6" ]] || check "status: IPv6 server" grep -qE '^  ::1@18853#dot\.test +ok, [0-9]+ ms$' <<< "$OUT"
+check "status: a commented server is not asked" bash -c "! grep -q commented <<< '$OUT'"
+status_with "127.0.0.1@18853#dot.test" "127.0.0.1@18853#other.test" "127.0.0.1@18853" "127.0.0.1@1#dot.test" "127.0.0.1@18854#dot.test"
+mixed="$OUT"
+check "status: some fail: exit 1" bash -c "[ $RC -eq 1 ] && grep -q '^2 of 5 answer' <<< '$OUT'"
+check "status: certificate of someone else" grep -qiE 'FAILED: certificate not valid for other\.test: hostname mismatch' <<< "$OUT"
+[[ -n "$v6" ]] || { status_with "::1@18853#dot.test"; check "status: IPv6 server without IPv6" grep -q 'no route to it (no IPv6 connection?)' <<< "$OUT"; }
+status_with "127.0.0.1@18853"
+check "status: no name to check" grep -qE '^  127\.0\.0\.1@18853 +ok, .*certificate not checked' <<< "$OUT"
+check "status: nothing listens" grep -qE '127\.0\.0\.1@1#dot\.test +FAILED: connection refused' <<< "$mixed"
+check "status: plain DNS on the port" grep -qE '@18854#dot\.test +FAILED: no (DNS over TLS|answer)' <<< "$mixed"
+if [[ "$silent" == "true" ]]; then
+    python3 -I -c 'import socket, time
+s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", 18856)); s.listen(5); time.sleep(60)' &
+    silent_pid=$!
+    sleep 0.5
+    status_with "127.0.0.1@18856#dot.test"
+    check "status: a server that never answers" grep -q 'FAILED: no answer in 2 s' <<< "$OUT"
+    kill "$silent_pid"; wait "$silent_pid" 2> /dev/null
+fi
+status_with "127.0.0.1@1#dot.test"
+check "status: none answers: says that DNS is not encrypted" bash -c "[ $RC -eq 1 ] && grep -q 'NOT ENCRYPTED' <<< '$OUT'"
+status_with
+check "status: no servers at all" bash -c "[ $RC -eq 1 ] && grep -q 'none: DNS is not encrypted' <<< '$OUT'"
+CONF="$RUN/unbound.conf" status_with "127.0.0.1@18853#dot.test"
+check "status: Unbound itself is down" bash -c "[ $RC -eq 1 ] && grep -q 'DOES NOT ANSWER on port 8953' <<< '$OUT' && grep -q '^All 1 answer' <<< '$OUT'"
+check "status: no openssl left running, no files left" bash -c "! pgrep -f '[s]_client.*18853' && [ -z \"\$(find '$T' -maxdepth 1 -name 'check_unbound_conf.*')\" ]"
+run_check --status "$LOCAL/unbound_custom.conf"
+check "status: goes with nothing else" [ "$RC" -eq 2 ]
+kill "$dot_pid"; wait "$dot_pid" 2> /dev/null
+
 # Large lists: wait for the load to finish, and a dropped SSH session
 # (SIGHUP) leaves no test Unbound behind.
 {

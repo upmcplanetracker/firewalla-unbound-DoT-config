@@ -31,6 +31,8 @@ nano unbound_custom.conf.new
 > [!IMPORTANT]
 > `unbound_custom.conf` ends with a bare `server:` line, so files that sort after it (for example from [firewalla-huge-blocklists](https://github.com/upmcplanetracker/firewalla-huge-blocklists)) load even without a `server:` line of their own. Files that sort *before* it still need one. See [Include order](docs/CONFIGURATION.md#background-info).
 
+Afterwards, `./check_unbound_conf.sh --status` shows whether Unbound and each DNS-over-TLS server answer. If none of the servers does, DNS still works but unencrypted, and only this tells you.
+
 ## Documentation
 
 Everything else is in **[docs/CONFIGURATION.md](docs/CONFIGURATION.md)**:

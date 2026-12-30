@@ -162,6 +162,8 @@ Firewalla does not ship `unbound-checkconf`. `check_unbound_conf.sh` does the sa
     ./check_unbound_conf.sh unbound_custom.conf.new        # test a new version without installing it
     ./check_unbound_conf.sh --install unbound_custom.conf.new   # test, then install
 
+(`--status` is something else: it looks at the [running resolver and the DNS servers](#verification).)
+
 *   **OK** (`exit 0`): the configuration loads.
 *   **FAIL** (`exit 1`): prints the file and line of the error. Nothing was changed.
 *   **UNKNOWN / ERROR** (`exit 2`): the test could not run (test port busy, out of memory, another run still going) or the install was refused. This says nothing about your config. Nothing was changed.
@@ -180,9 +182,23 @@ What it takes care of, compared with running a second Unbound by hand:
 
 ## Verification
 
-Check that Unbound is running:
+Is Unbound running, and does each DNS server answer over TLS?
 
-    sudo systemctl status unbound
+    ./check_unbound_conf.sh --status
+
+```
+Unbound:     1.26.1 (/home/pi/.firewalla/run/unbound/unbound)
+Resolver:    answers on port 8953 (14 ms, DNSSEC checked)
+DNS over TLS servers:
+  1.1.1.1@853#cloudflare-dns.com           ok, 41 ms
+  1.0.0.1@853#cloudflare-dns.com           ok, 39 ms
+  9.9.9.9@853#dns.quad9.net                FAILED: no answer in 5 s
+2 of 3 answer. Unbound uses the ones that do, so DNS stays encrypted.
+```
+
+It connects to every `forward-addr` in `unbound_local/`, checks the certificate for the name after the `#`, and asks for `example.com`. It changes nothing and needs no `sudo`. The exit status is `0` if all is well and `1` if anything doesn't answer. If **no** server answers, Unbound falls back to unencrypted DNS (unless you [turned that off](#never-fall-back-to-plaintext)), and browsing works as if nothing were wrong: this is where you see it.
+
+Is the service up, according to systemd: `sudo systemctl status unbound`
 
 To see detailed query activity (temporary):
 
