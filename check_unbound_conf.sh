@@ -9,6 +9,9 @@
 #   ./check_unbound_conf.sh --install FILE   test, then put FILE in place
 #       --force                              install even if FILE looks cut off
 #                                            or has no DoT forwarders
+#   ./check_unbound_conf.sh --status         Unbound's version, whether it answers,
+#                                            and whether each DoT server does
+#   ./check_unbound_conf.sh --version
 #
 # The test Unbound reads Firewalla's stock unbound.conf and every file in
 # unbound_local/ exactly like the real one, but on its own port, with its own
@@ -20,13 +23,16 @@
 #              1 = config does not load (nothing changed),
 #              2 = could not run the test, or refused (nothing changed),
 #              130 = interrupted.
+#              With --status: 0 = all is well, 1 = something does not answer,
+#              2 = could not look.
 #
 # Needs only what Firewalla already has (bash, coreutils, util-linux, sed,
-# grep). Run it
+# grep; --status also openssl and dig). Run it
 # as pi; no sudo needed. https://github.com/upmcplanetracker/firewalla-unbound-DoT-config
 
 set -euo pipefail
 
+VERSION="2.1.0"   # same as the release tag
 FW_HOME="${FW_HOME:-/home/pi/.firewalla}"
 UNBOUND_LOCAL_DIR="${UNBOUND_LOCAL_DIR:-$FW_HOME/config/unbound_local}"
 UNBOUND_CUSTOM_CONF="${UNBOUND_CUSTOM_CONF:-$UNBOUND_LOCAL_DIR/unbound_custom.conf}"
@@ -39,6 +45,8 @@ BACKUP_FILE="${BACKUP_FILE:-$(dirname "$FW_HOME")/unbound_custom.conf.bak}"
 # 18953 is used by firewalla-huge-blocklists' own config test.
 TEST_PORT="${TEST_PORT:-18954}"
 CHECK_TIMEOUT="${CHECK_TIMEOUT:-300}"
+# --status: seconds one server may take to connect and answer.
+STATUS_TIMEOUT="${STATUS_TIMEOUT:-5}"
 
 # The version being replaced waits here until the new one is in place. Found
 # at the start of an --install, it means the last one was interrupted.
@@ -69,7 +77,18 @@ die() {
 }
 
 usage() {
-    sed -n '3,23p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '3,/^# Needs only/p' "$0" | sed -e '$d' -e 's/^# \{0,1\}//'
+}
+
+# live_port - the port the running resolver listens on.
+live_port() {
+    sed -nE 's/^[[:space:]]*port:[[:space:]]*([0-9]+).*/\1/p' "$UNBOUND_CONF" | tail -n 1
+}
+
+# unbound_version - of the binary Firewalla uses, such as 1.26.1; nothing if unknown.
+unbound_version() {
+    LD_LIBRARY_PATH="$UNBOUND_RUN_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+        timeout -k 1 10 "$UNBOUND_BIN" -V 2>/dev/null | sed -nE '1s/^Version ([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' || true
 }
 
 # validate_env - reject settings that would otherwise crash the script, be
@@ -80,7 +99,7 @@ validate_env() {
         || die "CHECK_TIMEOUT must be a whole number of seconds, not '$CHECK_TIMEOUT'"
     [[ "$TEST_PORT" =~ ^[1-9][0-9]{3,4}$ ]] && (( TEST_PORT >= 1024 && TEST_PORT <= 65535 )) \
         || die "TEST_PORT must be a port from 1024 to 65535, not '$TEST_PORT'"
-    live_port=$(sed -nE 's/^[[:space:]]*port:[[:space:]]*([0-9]+).*/\1/p' "$UNBOUND_CONF" | tail -n 1)
+    live_port=$(live_port)
     [[ "$TEST_PORT" != "$live_port" ]] \
         || die "TEST_PORT $TEST_PORT is the running resolver's port - pick another one"
 }
@@ -118,16 +137,15 @@ warn_unauthenticated() {
     sed 's/^/    line /' <<< "$lines" >&2
 }
 
-# warn_reply_threshold - unwanted-reply-threshold helps an attacker on Unbound
+# warn_reply_threshold FOLDER - unwanted-reply-threshold helps an attacker on Unbound
 # up to 1.26.1 (CVE-2026-109125: the cache flush it triggers gives away the
-# port of a query). Looks at everything the test loads; the last value counts.
+# port of a query). Looks at every file in FOLDER; the last value counts.
 warn_reply_threshold() {
     local version value
-    value=$(cat "$WORK_DIR"/unbound_local/* 2>/dev/null | grep -E '^[[:space:]]*unwanted-reply-threshold:' \
+    value=$(cat "$1"/* 2>/dev/null | grep -E '^[[:space:]]*unwanted-reply-threshold:' \
         | tail -n 1 | grep -oE '[0-9]+') || value=0
     [[ ! "$value" =~ ^0*$ ]] || return 0
-    version=$(LD_LIBRARY_PATH="$UNBOUND_RUN_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
-        timeout -k 1 10 "$UNBOUND_BIN" -V 2>/dev/null | sed -nE '1s/^Version ([0-9]+\.[0-9]+\.[0-9]+).*/\1/p') || true
+    version=$(unbound_version)
     if [[ -n "$version" && "$(printf '%s\n' "$version" 1.26.2 | sort -V | head -n 1)" == 1.26.2 ]]; then
         return 0    # 1.26.2 or later
     fi
@@ -307,17 +325,136 @@ install_candidate() {
     echo "Now restart Unbound: sudo systemctl restart unbound"
 }
 
+# local_setting NAME - the last value of a setting in unbound_local/, without quotes.
+local_setting() {
+    cat "$UNBOUND_LOCAL_DIR"/* 2>/dev/null \
+        | sed -nE "s/^[[:space:]]*$1:[[:space:]]*\"?([^[:space:]\"]+).*/\1/p" | tail -n 1 || true
+}
+
+# forwarders - "ADDRESS PORT NAME" for each DNS server that unbound_local/ sends queries to over
+# TLS, in the order of the files. NAME is "-" if there is none to check the certificate against.
+forwarders() {
+    local f line
+    for f in "$UNBOUND_LOCAL_DIR"/*; do
+        grep -qE '^[[:space:]]*forward-(tls|ssl)-upstream:[[:space:]]*"?yes' "$f" 2>/dev/null || continue
+        while IFS= read -r line; do
+            [[ "$line" =~ ^[[:space:]]*forward-addr:[[:space:]]*\"?([0-9A-Fa-f:.]+)(@([0-9]+))?(#([A-Za-z0-9._-]+))? ]] || continue
+            # Unbound's own defaults: 853 with a name, 53 without.
+            printf '%s %s %s\n' "${BASH_REMATCH[1]}" \
+                "${BASH_REMATCH[3]:-$([[ -n "${BASH_REMATCH[5]}" ]] && echo 853 || echo 53)}" "${BASH_REMATCH[5]:--}"
+        done < <(grep -E '^[[:space:]]*forward-addr:' "$f")
+    done
+}
+
+# ask_dot ADDRESS PORT NAME - connect with TLS, check the certificate for NAME ("-": don't) and ask
+# for example.com. Sets ANSWER_MS and returns 0 when an answer came, or sets ANSWER_WHY.
+ask_dot() {
+    local address="$1" port="$2" name="$3" bundle start reply pid fd
+    local -a verify=()
+    ANSWER_MS="" ANSWER_WHY=""
+    bundle=$(local_setting tls-cert-bundle)
+    if [[ "$name" != "-" ]]; then
+        verify=(-servername "$name" -verify_hostname "$name" -verify_return_error)
+        [[ -z "$bundle" ]] || verify+=(-CAfile "$bundle")
+    fi
+    [[ "$address" != *:* ]] || address="[$address]"
+    # A query for example.com, A record, with its length in front as DNS over TCP and TLS has it.
+    printf '\x00\x1d\x4e\x54\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01' > "$WORK_DIR/query"
+    start=${EPOCHREALTIME/[.,]/}
+    # -quiet: only the answer on stdout, and the connection stays open after the query was sent.
+    exec {fd}< <(exec timeout -k 1 "$STATUS_TIMEOUT" openssl s_client -quiet -connect "$address:$port" \
+        "${verify[@]}" < "$WORK_DIR/query" 2> "$WORK_DIR/tls.log")
+    pid=$!
+    # Length (2 bytes), ID, flags: enough to see that it answers this query.
+    reply=$(head -c 6 <&"$fd" | od -An -tx1 | tr -d ' \n')
+    ANSWER_MS=$(( (${EPOCHREALTIME/[.,]/} - start) / 1000 ))
+    kill "$pid" 2>/dev/null || true
+    exec {fd}<&-
+    # The query's ID, and a first flag byte with the "this is an answer" bit; the last digit is the result.
+    if [[ "$reply" =~ ^....4e54[89a-f]..([0-9a-f])$ ]]; then
+        [[ "${BASH_REMATCH[1]}" != "0" ]] || return 0
+        ANSWER_WHY="answers with DNS error $((16#${BASH_REMATCH[1]}))"
+    elif ANSWER_WHY=$(grep -m 1 -oE 'verify error:.*' "$WORK_DIR/tls.log"); then
+        ANSWER_WHY="certificate not valid for $name: ${ANSWER_WHY##*:}"
+    elif grep -q 'refused' "$WORK_DIR/tls.log"; then
+        ANSWER_WHY="connection refused"
+    elif grep -qiE 'unreachable|no route|not supported by protocol|cannot assign' "$WORK_DIR/tls.log"; then
+        ANSWER_WHY="no route to it$([[ "$address" != *:* ]] || echo " (no IPv6 connection?)")"
+    elif (( ANSWER_MS >= STATUS_TIMEOUT * 1000 - 100 )); then
+        ANSWER_WHY="no answer in $STATUS_TIMEOUT s"
+    else
+        ANSWER_WHY="no DNS over TLS on this port"
+    fi
+    return 1
+}
+
+# show_status - what runs, and whether each DNS server answers. Changes nothing.
+show_status() {
+    local version port reply state address name working=0 total=0 bad=0
+    version=$(unbound_version)
+    echo "Unbound:     ${version:-version unknown} ($UNBOUND_BIN)"
+    warn_reply_threshold "$UNBOUND_LOCAL_DIR"
+
+    port=$(live_port)
+    if ! command -v dig > /dev/null; then
+        echo "Resolver:    not tested, dig is not installed"
+    elif reply=$(dig +time="$STATUS_TIMEOUT" +tries=1 -p "${port:-53}" @127.0.0.1 example.com A 2>/dev/null) \
+            && grep -q 'status: NOERROR' <<< "$reply"; then
+        state=$(sed -nE 's/^;; Query time: ([0-9]+) msec.*/\1/p' <<< "$reply")
+        echo "Resolver:    answers on port ${port:-53} (${state:-?} ms$(grep -qE '^;; flags:[^;]* ad[ ;]' <<< "$reply" && echo ", DNSSEC checked"))"
+    else
+        state=$(sed -nE 's/.*status: ([A-Z]+),.*/\1/p' <<< "$reply")
+        echo "Resolver:    DOES NOT ANSWER on port ${port:-53}${state:+ ($state)}: DNS is down. See 'Troubleshooting' in docs/CONFIGURATION.md"
+        bad=1
+    fi
+
+    command -v openssl > /dev/null || die "openssl is not installed, so the DNS servers can't be tested"
+    echo "DNS over TLS servers:"
+    while read -r address port name; do
+        total=$((total + 1))
+        if ask_dot "$address" "$port" "$name"; then
+            working=$((working + 1))
+            state="ok, ${ANSWER_MS} ms$([[ "$name" != "-" ]] || echo ", BUT NO NAME: certificate not checked")"
+        else
+            state="FAILED: $ANSWER_WHY"
+        fi
+        [[ "$name" == "-" ]] && name="" || name="#$name"
+        printf '  %-40s %s\n' "$address@$port$name" "$state"
+    done < <(forwarders)
+    if (( total == 0 )); then
+        echo "  none: DNS is not encrypted. Install unbound_custom.conf as described in the README."
+        return 1
+    elif (( working == 0 )); then
+        if [[ "$(local_setting forward-first)" == "yes" ]]; then
+            echo "None answers, so Unbound asks the DNS root servers itself (forward-first: yes). That is NOT ENCRYPTED."
+        else
+            echo "None answers, so only names in the cache still work."
+        fi
+        return 1
+    elif (( working < total )); then
+        echo "$working of $total answer. Unbound uses the ones that do, so DNS stays encrypted."
+        return 1
+    fi
+    echo "All $total answer. The times include connecting; Unbound keeps connections open and is faster."
+    return "$bad"
+}
+
 main() {
-    local install=false force=false in_place=false candidate="" source="" problems="" before="" rc=0
+    local install=false force=false status=false in_place=false candidate="" source="" problems="" before="" rc=0
     while [[ $# -gt 0 ]]; do
         case "$1" in
             -h|--help) usage; exit 0 ;;
             --install) install=true; shift ;;
             --force) force=true; shift ;;
+            --status) status=true; shift ;;
+            --version) echo "check_unbound_conf.sh $VERSION"; exit 0 ;;
             -*) usage >&2; exit 2 ;;
             *) [[ -z "$candidate" ]] || { usage >&2; exit 2; }; candidate="$1"; shift ;;
         esac
     done
+    if [[ "$status" == "true" && ( "$install" == "true" || -n "$candidate" ) ]]; then
+        die "--status goes with no other option"
+    fi
     if [[ "$install" == "true" && -z "$candidate" ]]; then
         die "--install needs the new file, e.g. --install ~/unbound_custom.conf.new"
     fi
@@ -337,6 +474,16 @@ main() {
     [[ -x "$UNBOUND_BIN" && -r "$UNBOUND_CONF" ]] \
         || die "$UNBOUND_BIN or $UNBOUND_CONF not found - is Unbound selected as the resolver in the Firewalla app?"
     [[ -d "$UNBOUND_LOCAL_DIR" ]] || die "$UNBOUND_LOCAL_DIR does not exist (mkdir -p it first)"
+
+    if [[ "$status" == "true" ]]; then
+        [[ "$STATUS_TIMEOUT" =~ ^[1-9][0-9]?$ ]] || die "STATUS_TIMEOUT must be 1 to 99 seconds, not '$STATUS_TIMEOUT'"
+        trap cleanup EXIT
+        trap 'exit 130' INT TERM HUP
+        WORK_DIR=$(mktemp -d "${TMPDIR:-/tmp}/check_unbound_conf.XXXXXX") \
+            || die "could not create a temporary folder in ${TMPDIR:-/tmp}"
+        show_status && exit 0
+        exit 1
+    fi
 
     validate_env
 
@@ -370,7 +517,7 @@ main() {
 
     before=$(list_local)
     build_test_conf "$candidate"
-    warn_reply_threshold
+    warn_reply_threshold "$WORK_DIR/unbound_local"
     run_test || rc=$?
     if (( rc != 0 )); then
         [[ "$install" == "true" ]] && echo "Nothing was installed."
