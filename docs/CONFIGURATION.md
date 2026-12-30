@@ -348,6 +348,7 @@ To watch blocks live: `sudo journalctl -u unbound -f -o cat | grep --line-buffer
 *   The stock conf shown above is the one shipped with 1.26.1.
 *   1.26.1 changes one default: `val-clean-additional` is now off. This config doesn't set it, so there's nothing to do.
 *   `unbound_custom.conf` was trimmed: `harden-referral-path` and `so-reuseport` were removed, settings that are already defaults were dropped, `hide-identity`/`hide-version` were added, and `serve-expired` now has limits (`serve-expired-ttl`, `serve-expired-client-timeout`). See [Optional Extra Hardening](#optional-extra-hardening) for the reasons.
+*   `unbound_custom.conf` now sets `deny-any: yes`: queries of type `ANY` get an empty answer. Normal lookups (`A`, `AAAA`, `MX`, ...) are not affected.
 *   Added a config test, an include-order warning for blocklist users, and RAM-based cache guidance.
 *   `unbound_custom.conf` now ends with a bare `server:` line, so a file sorting after it without its own `server:` line no longer stops Unbound.
 *   Added `check_unbound_conf.sh`: it waits for big blocklists to finish loading, uses its own copy of the trust anchor, and installs a new config atomically. Installing no longer means editing the live file in `unbound_local/`.
