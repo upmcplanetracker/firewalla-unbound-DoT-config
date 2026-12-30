@@ -344,7 +344,7 @@ To watch blocks live: `sudo journalctl -u unbound -f -o cat | grep --line-buffer
 
 ## What Changed for 1.26.1
 
-*   Firewalla now ships Unbound **1.26.1** natively (previously 1.14.0, from 2021). That's five years of DNSSEC, DoT and security fixes, so building your own Unbound is no longer necessary.
+*   Firewalla now ships Unbound **1.26.1** natively (previously 1.14.0, from 2021). That's five years of DNSSEC, DoT and security fixes, so building your own Unbound is no longer necessary. For newer fixes, see [below](#security-fixes-after-1261).
 *   The stock conf shown above is the one shipped with 1.26.1.
 *   1.26.1 changes one default: `val-clean-additional` is now off. This config doesn't set it, so there's nothing to do.
 *   `unbound_custom.conf` was trimmed: `harden-referral-path` and `so-reuseport` were removed, settings that are already defaults were dropped, `hide-identity`/`hide-version` were added, and `serve-expired` now has limits (`serve-expired-ttl`, `serve-expired-client-timeout`). See [Optional Extra Hardening](#optional-extra-hardening) for the reasons.
@@ -352,6 +352,16 @@ To watch blocks live: `sudo journalctl -u unbound -f -o cat | grep --line-buffer
 *   Added a config test, an include-order warning for blocklist users, and RAM-based cache guidance.
 *   `unbound_custom.conf` now ends with a bare `server:` line, so a file sorting after it without its own `server:` line no longer stops Unbound.
 *   Added `check_unbound_conf.sh`: it waits for big blocklists to finish loading, uses its own copy of the trust anchor, and installs a new config atomically. Installing no longer means editing the live file in `unbound_local/`.
+
+### Security Fixes After 1.26.1
+
+Unbound 1.26.2 (October 2026) and 1.26.3 (December 2026) fix 16 security problems that Firewalla's 1.26.1 still has. With the stock conf plus this config, little of that is within reach:
+
+*   Most need a feature that neither file turns on: DNS over QUIC, DNSCrypt, DNS64, `fast_reload`, `tcp-connection-limit`, an extra trust anchor, or `unwanted-reply-threshold` (see [Optional Extra Hardening](#optional-extra-hardening)).
+*   Three need a malicious DNS server that Unbound asks directly. With DoT it only asks the providers you list. It asks others while it falls back to plain recursion; `forward-first: no` [rules that out](#never-fall-back-to-plaintext). The worst of them, CVE-2026-129515, crashes Unbound when a device on your network sends a query of type `ANY` or `RRSIG` for the attacker's domain. `deny-any: yes` already answers `ANY` queries itself.
+*   One (CVE-2026-134909) needs one of your DoT providers to misbehave.
+
+So there is no need to build your own Unbound for this. The newer version comes with a Firewalla update; [check yours](#background-info) from time to time. Details: [Unbound's advisories](https://nlnetlabs.nl/projects/unbound/security-advisories/).
 
 * * *
 
